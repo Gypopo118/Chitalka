@@ -39,6 +39,9 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync android
 
+      - name: Patch Android edge-to-edge
+        run: node scripts/patch-android.js
+
       - name: Build debug APK
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon

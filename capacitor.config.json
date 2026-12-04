@@ -2,5 +2,11 @@
   "appId": "ru.chitalca.app",
   "appName": "Читалка",
   "webDir": "www",
-  "backgroundColor": "#181a1e"
+  "backgroundColor": "#181a1e",
+  "plugins": {
+    "StatusBar": {
+      "overlaysWebView": true,
+      "style": "DARK"
+    }
+  }
 }

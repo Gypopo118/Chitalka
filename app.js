@@ -31,6 +31,12 @@ let searchTimer = null;
 let searchViewportLock = false;
 let searchFullHeight = 0;
 let searchSession = 0;
+let clockTimer = null;
+let batteryLevel = null;
+let batteryCharging = false;
+let statusBarBound = false;
+let statusBarMode = null;
+let statusBarAttempts = 0;
 let longPressId = null;
 let pressTimer = null;
 let settingsDebounceTimer = null;
@@ -227,6 +233,8 @@ function render() {
     app.appendChild(searchView);
     if (searchHadFocus) requestAnimationFrame(() => { const input = searchView.querySelector('#search-input'); try { input?.focus({ preventScroll: true }); } catch (_) {} });
   }
+  if (view === 'reader') { updateClock(); applyBatteryUI(); }
+  syncStatusBar();
   if (view === 'reader') requestAnimationFrame(ensurePagination);
 }
 async function init() {
@@ -340,6 +348,7 @@ function renderReader() {
   const waiting = !loaded || !cache;
   return `<main class="app-shell reader ${chromeVisible ? 'chrome-visible' : ''}" style="--reader-size:${settings.fontSize}px;--reader-lh:${settings.lineHeight};--reader-bg:${settings.bg};--reader-text:${settings.text};--reader-font:${settings.font === 'serif' ? 'Georgia, serif' : 'Arial, sans-serif'}">
     <section class="reader-stage" id="reader-stage"><div class="reader-copy ${settings.wordWrap ? 'word-wrap' : ''}" id="reader-copy">${paragraphs}</div></section>
+    <div class="reader-statusbar" aria-hidden="true"><span class="reader-clock" id="reader-clock"></span><span class="reader-battery" id="reader-battery"><span class="battery-icon"><span class="battery-shell"><span class="battery-fill" id="reader-battery-fill"></span></span></span><span id="reader-battery-text"></span></span></div>
     ${waiting ? '<div class="reader-loading" aria-hidden="true"><span class="reader-spinner"></span></div>' : ''}
     <div class="reader-chrome"><header class="reader-topbar"><button class="back-btn" id="back-library" aria-label="Назад в библиотеку"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button><div class="reader-title">${escapeHTML(book.title)}</div></header><footer class="reader-bottom"><button class="search-pill" id="open-search" aria-label="Поиск"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg></button><button class="settings-pill" id="open-settings">Настройки</button><button class="toc-pill" id="open-toc" aria-label="Оглавление"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>${searchOriginPage != null ? '<button class="search-back" id="search-back" aria-label="Вернуться к странице поиска"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span>Назад</span></button>' : ''}</footer></div>
     <div class="page-progress">${progress}%</div>
@@ -1703,6 +1712,85 @@ async function unzip(file) {
   return { text, img };
 }
 
+function updateClock() {
+  const el = document.querySelector('#reader-clock');
+  if (!el) return;
+  const now = new Date();
+  el.textContent = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+function scheduleClock() {
+  clearTimeout(clockTimer);
+  const now = new Date();
+  const delay = 60000 - now.getSeconds() * 1000 - now.getMilliseconds() + 50;
+  clockTimer = setTimeout(() => { updateClock(); scheduleClock(); }, delay);
+}
+function applyBatteryUI() {
+  const group = document.querySelector('#reader-battery');
+  const text = document.querySelector('#reader-battery-text');
+  const fill = document.querySelector('#reader-battery-fill');
+  if (!group || !text || !fill) return;
+  if (batteryLevel == null) { group.style.visibility = 'hidden'; return; }
+  group.style.visibility = '';
+  const percent = Math.max(0, Math.min(100, Math.round(batteryLevel * 100)));
+  text.textContent = `${percent}%`;
+  fill.style.width = `${percent}%`;
+  group.classList.toggle('charging', batteryCharging);
+}
+function initBattery() {
+  if (!navigator.getBattery) return;
+  navigator.getBattery().then(battery => {
+    const apply = () => { batteryLevel = battery.level; batteryCharging = battery.charging; applyBatteryUI(); };
+    battery.addEventListener?.('levelchange', apply);
+    battery.addEventListener?.('chargingchange', apply);
+    apply();
+  }).catch(() => {});
+}
+function cacheStatusBarHeight(statusBar) {
+  try {
+    statusBar.getInfo?.()?.then?.(info => {
+      if (info?.height) document.documentElement.style.setProperty('--statusbar-height', `${info.height}px`);
+    })?.catch?.(() => {});
+  } catch (_) {}
+}
+function syncStatusBar() {
+  const statusBar = window.Capacitor?.Plugins?.StatusBar;
+  if (!statusBar) return;
+  const mode = view === 'reader' ? 'hidden' : 'shown';
+  if (statusBarMode === mode) return;
+  statusBarMode = mode;
+  try {
+    if (mode === 'hidden') {
+      const finishHide = () => {
+        if (statusBarMode !== 'hidden' || view !== 'reader') return;
+        statusBar.setOverlaysWebView?.({ overlay: true })?.catch?.(() => {});
+        statusBar.hide?.()?.catch?.(() => {});
+      };
+      const info = statusBar.getInfo?.();
+      if (info && typeof info.then === 'function') {
+        info.then(result => {
+          if (result?.height) document.documentElement.style.setProperty('--statusbar-height', `${result.height}px`);
+        }).catch(() => {}).then(finishHide);
+      } else {
+        finishHide();
+      }
+    } else {
+      cacheStatusBarHeight(statusBar);
+      statusBar.show?.()?.catch?.(() => {});
+    }
+  } catch (_) {}
+}
+function setupStatusBar() {
+  if (statusBarBound) { syncStatusBar(); return; }
+  const statusBar = window.Capacitor?.Plugins?.StatusBar;
+  if (!statusBar) {
+    if (statusBarAttempts++ < 20) setTimeout(setupStatusBar, 250);
+    return;
+  }
+  statusBarBound = true;
+  try { statusBar.setStyle?.({ style: 'DARK' })?.catch?.(() => {}); } catch (_) {}
+  cacheStatusBarHeight(statusBar);
+  syncStatusBar();
+}
 let nativeBackBound = false;
 let nativeBackAttempts = 0;
 function setupNativeBack() {
@@ -1728,8 +1816,17 @@ window.addEventListener('resize', () => {
   if (view === 'reader') { paginationCaches.clear(); positionedId = null; render(); }
 });
 window.addEventListener('pagehide', () => { try { saveState(activeBook()); } catch (_) {} });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { try { saveState(activeBook()); } catch (_) {} } });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { try { saveState(activeBook()); } catch (_) {} return; }
+  updateClock();
+  scheduleClock();
+  statusBarMode = null;
+  syncStatusBar();
+});
 document.addEventListener('error', event => { const target = event.target; if (target instanceof HTMLImageElement && target.closest('.cover')) target.remove(); }, true);
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 setupNativeBack();
+setupStatusBar();
+initBattery();
+scheduleClock();
 init();

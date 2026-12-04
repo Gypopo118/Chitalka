@@ -31,6 +31,7 @@ python -m http.server 4173
 - оглавление FB2, EPUB (nav/NCX) и DOCX: кнопка с полосками рядом с «Настройки», прокручиваемый список глав, переход к главе и подсветка текущей; для старых книг — fallback по заголовкам на страницах;
 - поиск по книге: кнопка-лупа слева от «Настройки», полноэкранное поле с автоматическим фокусом и клавиатурой, результаты с контекстом и подсветкой совпадений, переход к странице и чип «Назад» к странице, с которой поиск был начат;
 - в Android аппаратная кнопка и жест «Назад»: из читалки — свернуть приложение, из библиотеки — открыть последнюю книгу; настройки и оглавление закрываются первым нажатием (плагин `@capacitor/app`);
+- полноэкранное чтение в Android: системный статус-бар скрыт, свой статус-бар с временем и зарядом батареи, фон заливает экран до выреза камеры, шторка уведомлений остаётся доступной свайпом сверху;
 - импорт с форматированием: жирный/курсив, абзацы, заголовки, маркированные списки и картинки (FB2, EPUB, DOCX; TXT без форматирования);
 - определение кодировки TXT/FB2: UTF-8 (с BOM и без), UTF-16LE/BE, Windows-1251, KOI8-R;
 - обложки FB2 и EPUB в библиотеке (даунскейл до 512px);
@@ -43,6 +44,23 @@ python -m http.server 4173
 - мёртвая кнопка-радуга фона удалена (остался рабочий custom-color);
 - локальная яркость режима чтения через свайп вверх/вниз;
 - `manifest.webmanifest`, иконка и service worker для PWA.
+
+## Полноэкранное чтение (Android)
+
+В режиме чтения системный статус-бар скрывается плагином `@capacitor/status-bar`, чтобы яркие
+системные часы и иконки не отвлекали.
+Поверх фона рисуется свой статус-бар: слева время, справа схематичная батарея и процент заряда.
+Время обновляется таймером, привязанным к началу минуты (одно пробуждение в минуту, без опроса),
+а заряд — через Battery Status API по событиям `levelchange` и `chargingchange`, тоже без polling.
+
+Окно переведено в edge-to-edge (`WindowCompat.setDecorFitsSystemWindows(false)`), включён режим
+`LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS` (на старых Android — `SHORT_EDGES`), поэтому фон заливает
+экран до верхней рамки и под вырез камеры. Для скрытых баров задан
+`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`: свайп сверху временно показывает статус-бар и открывает
+шторку уведомлений. В библиотеке системный статус-бар остаётся видимым.
+
+Нативный патч применяется после `npx cap add/sync android`:
+`node scripts/patch-android.js` (в CI — отдельный шаг).
 
 ## Форматы
 
@@ -72,7 +90,8 @@ Workflow `.github/workflows/android-apk.yml` собирает debug-APK чере
 
 1. `npm ci` → `npm run sync-www` (копирует веб-файлы в `www/`);
 2. `npx cap add android`, подмена иконок из `android-res/`, `npx cap sync android`;
-3. `./gradlew assembleDebug` → артефакт `chitalca-debug-apk`.
+3. `node scripts/patch-android.js` — edge-to-edge, вырез камеры и immersive-режим;
+4. `./gradlew assembleDebug` → артефакт `chitalca-debug-apk`.
 
 Запуск: push в `main`/`master` или вручную (Actions → Android APK → Run workflow).
 Готовый APK: `android/app/build/outputs/apk/debug/app-debug.apk`, package `ru.chitalca.app`.
@@ -85,4 +104,5 @@ npm run sync-www
 npx cap add android
 cp -r android-res/mipmap-* android/app/src/main/res/
 npx cap sync android
+npm run android:patch
 ```
