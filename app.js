@@ -8,8 +8,7 @@ const BG_NAMES = { '#1e2024': 'графит', '#25221f': 'шоколад', '#302
 const CUSTOM_BG_DEFAULT = '#2b3038';
 const DEMO_BOOKS = [
   { id: 'demo-master', title: 'Мастер и Маргарита', author: 'Михаил Булгаков', format: 'FB2', progress: 63, text: `Глава первая\n\nНикогда не разговаривайте с неизвестными.\n\nОднажды весною, в час небывало жаркого заката, в Москве, на Патриарших прудах появились два гражданина. Первый из них — приблизительно сорока лет, одетый в серый летний костюм, был маленького роста, темноволос, упитан и лыс.\n\nВторой — молодой человек в клетчатом кепе — был плечист, рыжеват, с вихрастой копной волос.\n\nПисатель и редактор спорили о том, как человек распоряжается собственной судьбой. Вечер постепенно становился прохладным, а город зажигал первые огни.\n\nИ всё это было удивительно тихо, будто сама Москва ненадолго задержала дыхание.`, cover: 'gradient-gold', updated: Date.now() - 1000 * 60 * 17 },
-  { id: 'demo-dune', title: 'Дюна', author: 'Фрэнк Герберт', format: 'EPUB', progress: 27, text: `Книга первая\n\nДюна\n\nВ начале был голос. И голос говорил о пустыне, о ветре, который шёл по песку, и о людях, научившихся слушать тишину.\n\nПол покинул комнату и подошёл к окну. За стеклом лежал холодный вечер. Он думал о дороге, которая ждала его, и о доме, который уже никогда не будет прежним.\n\nКаждое решение имеет цену. Но иногда цена бездействия оказывается ещё выше.`, cover: 'gradient-blue', updated: Date.now() - 1000 * 60 * 60 * 3 },
-  { id: 'demo-notes', title: 'Тихие заметки', author: 'Личная библиотека', format: 'TXT', progress: 100, text: `Заметка\n\nЭто место для коротких текстов, которые хочется сохранить.\n\nЧтение завершено. Возвращайтесь к любимым историям в любой момент.`, cover: null, updated: Date.now() - 1000 * 60 * 60 * 28 }
+  { id: 'demo-dune', title: 'Дюна', author: 'Фрэнк Герберт', format: 'EPUB', progress: 27, text: `Книга первая\n\nДюна\n\nВ начале был голос. И голос говорил о пустыне, о ветре, который шёл по песку, и о людях, научившихся слушать тишину.\n\nПол покинул комнату и подошёл к окну. За стеклом лежал холодный вечер. Он думал о дороге, которая ждала его, и о доме, который уже никогда не будет прежним.\n\nКаждое решение имеет цену. Но иногда цена бездействия оказывается ещё выше.`, cover: 'gradient-blue', updated: Date.now() - 1000 * 60 * 60 * 3 }
 ];
 
 const DEFAULT_STATE = {
@@ -26,6 +25,12 @@ const paginationCaches = new Map();
 let view = 'library';
 let chromeVisible = false;
 let settingsOpen = false;
+let searchStartPage = null;
+let searchOriginPage = null;
+let searchTimer = null;
+let searchViewportLock = false;
+let searchFullHeight = 0;
+let searchSession = 0;
 let longPressId = null;
 let pressTimer = null;
 let settingsDebounceTimer = null;
@@ -133,7 +138,7 @@ function readLocalState() {
         activeBookId = saved?.activeBookId || null;
         lastReaderId = saved?.lastReaderId || null;
       }
-      if (Array.isArray(saved?.books)) legacyBooks = saved.books;
+      if (Array.isArray(saved?.books)) legacyBooks = saved.books.filter(book => book?.id !== 'demo-notes');
     }
   } catch (_) {}
   if (!['#ffffff', '#fff7ea', '#f8ecd7', '#f0dfc3', '#e1c9a6'].includes(settings.text)) settings.text = '#f8ecd7';
@@ -211,10 +216,17 @@ function coverMarkup(book) {
 }
 function render() {
   if (!state.ready) { app.innerHTML = '<div class="boot-screen"><span class="reader-spinner"></span></div>'; return; }
+  const searchView = document.querySelector('.search-view');
+  const searchHadFocus = !!searchView && document.activeElement === searchView.querySelector('#search-input');
+  if (searchView) searchView.remove();
   document.documentElement.classList.toggle('reader-open', view === 'reader');
   app.innerHTML = view === 'reader' && activeBook() ? renderReader() : renderLibrary();
   if (settingsOpen) app.insertAdjacentHTML('beforeend', renderSettings());
   bindEvents();
+  if (searchView) {
+    app.appendChild(searchView);
+    if (searchHadFocus) requestAnimationFrame(() => { const input = searchView.querySelector('#search-input'); try { input?.focus({ preventScroll: true }); } catch (_) {} });
+  }
   if (view === 'reader') requestAnimationFrame(ensurePagination);
 }
 async function init() {
@@ -252,6 +264,18 @@ async function init() {
   } else {
     state.books = Array.isArray(local.legacyBooks) ? local.legacyBooks.slice() : [];
     state.books.forEach(book => loadedContent.add(book.id));
+  }
+  if (state.books.some(book => book.id === 'demo-notes')) {
+    state.books = state.books.filter(book => book.id !== 'demo-notes');
+    if (state.activeBookId === 'demo-notes') state.activeBookId = null;
+    if (state.lastReaderId === 'demo-notes') state.lastReaderId = null;
+    loadedContent.delete('demo-notes');
+    paginationCaches.delete('demo-notes');
+    if (dbReady) {
+      try { await deleteBookRecord('demo-notes'); }
+      catch (error) { console.warn('chitalca: не удалось удалить демо-книгу', error); }
+    }
+    saveState();
   }
   let seeded = false;
   try { seeded = !!localStorage.getItem(SEEDED_KEY); } catch (_) {}
@@ -317,7 +341,7 @@ function renderReader() {
   return `<main class="app-shell reader ${chromeVisible ? 'chrome-visible' : ''}" style="--reader-size:${settings.fontSize}px;--reader-lh:${settings.lineHeight};--reader-bg:${settings.bg};--reader-text:${settings.text};--reader-font:${settings.font === 'serif' ? 'Georgia, serif' : 'Arial, sans-serif'}">
     <section class="reader-stage" id="reader-stage"><div class="reader-copy ${settings.wordWrap ? 'word-wrap' : ''}" id="reader-copy">${paragraphs}</div></section>
     ${waiting ? '<div class="reader-loading" aria-hidden="true"><span class="reader-spinner"></span></div>' : ''}
-    <div class="reader-chrome"><header class="reader-topbar"><button class="back-btn" id="back-library" aria-label="Назад в библиотеку"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button><div class="reader-title">${escapeHTML(book.title)}</div></header><footer class="reader-bottom"><button class="settings-pill" id="open-settings">Настройки</button><button class="toc-pill" id="open-toc" aria-label="Оглавление"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></footer></div>
+    <div class="reader-chrome"><header class="reader-topbar"><button class="back-btn" id="back-library" aria-label="Назад в библиотеку"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button><div class="reader-title">${escapeHTML(book.title)}</div></header><footer class="reader-bottom"><button class="search-pill" id="open-search" aria-label="Поиск"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg></button><button class="settings-pill" id="open-settings">Настройки</button><button class="toc-pill" id="open-toc" aria-label="Оглавление"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>${searchOriginPage != null ? '<button class="search-back" id="search-back" aria-label="Вернуться к странице поиска"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span>Назад</span></button>' : ''}</footer></div>
     <div class="page-progress">${progress}%</div>
     <div class="brightness-indicator" id="brightness-indicator">☀ ${Math.round((1 - settings.brightness) * 100)}%</div><div class="brightness-overlay" style="opacity:${settings.brightness}"></div>
   </main>`;
@@ -339,6 +363,8 @@ function plural(n, one, few, many) { const m = n % 10, h = n % 100; return m ===
 function clampLineHeight(value) { return Math.min(2.4, Math.max(1.2, Math.round((Number(value) || 1.65) * 20) / 20)); }
 function openReader(id, { push = true } = {}) {
   const book = state.books.find(item => item.id === id); if (!book) return;
+  searchOriginPage = null;
+  searchStartPage = null;
   readerPageIndex = book.pageIndex ?? 0;
   positionedId = null;
   state.activeBookId = id; state.lastReaderId = id; book.updated = Date.now(); saveState(book); view = 'reader'; chromeVisible = false; longPressId = null;
@@ -355,6 +381,8 @@ function openReader(id, { push = true } = {}) {
   }
 }
 function openLibrary({ push = true } = {}) {
+  searchOriginPage = null;
+  searchStartPage = null;
   state.activeBookId = null; positionedId = null; saveState(); view = 'library'; settingsOpen = false; chromeVisible = false;
   if (push) history.pushState({ view: 'library' }, '', '#library');
   else history.replaceState({ view: 'library' }, '', '#library');
@@ -367,6 +395,7 @@ function minimizeApp() {
   }
 }
 function navigateBack() {
+  if (document.querySelector('.search-view')) { closeSearch(); return true; }
   if (document.querySelector('.toc-popup')) { closeToc(); return true; }
   if (settingsOpen) { settingsOpen = false; flushPendingSettingsApply(); render(); return true; }
   if (view === 'reader') { minimizeApp(); return true; }
@@ -497,6 +526,145 @@ function openToc() {
     closeToc();
     goToPage(entry.page);
   });
+}
+function searchTextsFor(book, cache) {
+  if (!cache.searchTexts) {
+    cache.searchTexts = cache.pages.map(page => (book.html ? htmlToText(page) : page).replace(/\s+/g, ' ').trim());
+    cache.searchLower = cache.searchTexts.map(text => text.toLowerCase());
+  }
+  return cache.searchTexts;
+}
+function searchSnippet(text, index, length) {
+  let start = Math.max(0, index - 45);
+  let end = Math.min(text.length, index + length + 80);
+  if (start > 0) {
+    const space = text.lastIndexOf(' ', start);
+    if (space >= 0 && space > index - 100) start = space + 1;
+  }
+  if (end < text.length) {
+    const space = text.indexOf(' ', end);
+    if (space >= 0 && space < index + length + 120) end = space;
+  }
+  return `${start > 0 ? '…' : ''}${escapeHTML(text.slice(start, index))}<mark>${escapeHTML(text.slice(index, index + length))}</mark>${escapeHTML(text.slice(index + length, end))}${end < text.length ? '…' : ''}`;
+}
+function runSearch(overlay, rawQuery) {
+  const list = overlay.querySelector('.search-results');
+  const query = (rawQuery || '').trim().replace(/\s+/g, ' ');
+  if (!query) { overlay.__searchResults = []; list.innerHTML = ''; return; }
+  if (query.length < 2) { overlay.__searchResults = []; list.innerHTML = '<div class="search-empty">Введите хотя бы два символа</div>'; return; }
+  const book = activeBook();
+  const cache = book ? paginationCaches.get(book.id) : null;
+  if (!cache) { overlay.__searchResults = []; list.innerHTML = '<div class="search-empty">Текст книги ещё не готов</div>'; return; }
+  const texts = searchTextsFor(book, cache);
+  const needle = query.toLowerCase();
+  const results = [];
+  for (let page = 0; page < texts.length && results.length < 100; page++) {
+    const lower = cache.searchLower[page];
+    let from = 0;
+    let perPage = 0;
+    while (perPage < 3 && results.length < 100) {
+      const index = lower.indexOf(needle, from);
+      if (index < 0) break;
+      results.push({ page, html: searchSnippet(texts[page], index, query.length) });
+      perPage += 1;
+      from = index + Math.max(1, needle.length);
+    }
+  }
+  overlay.__searchResults = results;
+  if (!results.length) { list.innerHTML = '<div class="search-empty">Ничего не найдено</div>'; return; }
+  list.innerHTML = results.map((result, index) => `<button type="button" class="search-result" data-result-index="${index}"><span class="search-result-page">стр. ${result.page + 1}</span>${result.html}</button>`).join('');
+}
+function releaseSearchViewport(session, callback) {
+  const target = searchFullHeight || window.innerHeight;
+  const started = Date.now();
+  const wait = () => {
+    if (session !== searchSession) return;
+    if (window.innerHeight >= target - 2 || Date.now() - started > 900) {
+      searchViewportLock = false;
+      callback?.();
+      return;
+    }
+    setTimeout(wait, 40);
+  };
+  wait();
+}
+function removeSearchView() {
+  clearTimeout(searchTimer);
+  const searchView = document.querySelector('.search-view');
+  if (!searchView) return 0;
+  const session = searchView.__session || searchSession;
+  searchView.querySelector('#search-input')?.blur();
+  searchView.remove();
+  return session;
+}
+function closeSearch() {
+  const session = removeSearchView();
+  if (!session) return;
+  searchStartPage = null;
+  releaseSearchViewport(session, () => {
+    if (view === 'reader' && activeBook() && !currentPagination(activeBook())) {
+      paginationCaches.clear();
+      positionedId = null;
+      render();
+    }
+  });
+}
+function selectSearchResult(page) {
+  const origin = searchStartPage ?? readerPageIndex;
+  const session = removeSearchView();
+  if (!session) return;
+  searchStartPage = null;
+  searchOriginPage = origin;
+  releaseSearchViewport(session, () => {
+    chromeVisible = true;
+    goToPage(page);
+  });
+}
+function returnFromSearch() {
+  if (searchOriginPage == null) return;
+  const targetPage = searchOriginPage;
+  searchOriginPage = null;
+  searchStartPage = null;
+  chromeVisible = true;
+  goToPage(targetPage);
+}
+function openSearch() {
+  closeSearch();
+  searchStartPage = readerPageIndex;
+  searchFullHeight = window.innerHeight;
+  searchViewportLock = true;
+  const session = ++searchSession;
+  const overlay = document.createElement('div');
+  overlay.className = 'search-view';
+  overlay.__session = session;
+  overlay.style.setProperty('--search-bg', state.settings.bg);
+  overlay.style.setProperty('--search-text', state.settings.text);
+  overlay.innerHTML = `<header class="search-head"><button type="button" class="search-exit" id="search-exit" aria-label="Закрыть поиск"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button><div class="search-field"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg><input id="search-input" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="Поиск по книге" aria-label="Поиск по книге"><button type="button" class="search-clear" id="search-clear" aria-label="Очистить">×</button></div></header><div class="search-results" id="search-results"></div>`;
+  document.querySelector('#app').appendChild(overlay);
+  const input = overlay.querySelector('#search-input');
+  const list = overlay.querySelector('.search-results');
+  const clearResults = () => { overlay.__searchResults = []; list.innerHTML = ''; };
+  input.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    const query = input.value.trim();
+    if (!query) { clearResults(); return; }
+    searchTimer = setTimeout(() => runSearch(overlay, query), 280);
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    clearTimeout(searchTimer);
+    runSearch(overlay, input.value);
+  });
+  overlay.querySelector('#search-exit').addEventListener('click', closeSearch);
+  overlay.querySelector('#search-clear').addEventListener('click', () => { input.value = ''; clearResults(); input.focus(); });
+  list.addEventListener('click', event => {
+    const row = event.target.closest('.search-result');
+    if (!row) return;
+    const result = overlay.__searchResults?.[Number(row.dataset.resultIndex)];
+    if (result) selectSearchResult(result.page);
+  });
+  requestAnimationFrame(() => { try { input.focus({ preventScroll: true }); } catch (_) { input.focus(); } });
 }
 function scheduleSettingsApply() {
   if (settingsDebounceTimer != null) clearTimeout(settingsDebounceTimer);
@@ -701,6 +869,8 @@ function bindEvents() {
   document.querySelectorAll('.cancel-delete').forEach(btn => btn.addEventListener('click', () => { longPressId = null; render(); }));
   document.querySelector('#back-library')?.addEventListener('click', () => openLibrary());
   document.querySelector('#open-settings')?.addEventListener('click', () => { settingsOpen = true; render(); });
+  document.querySelector('#open-search')?.addEventListener('click', openSearch);
+  document.querySelector('#search-back')?.addEventListener('click', returnFromSearch);
   document.querySelector('#open-toc')?.addEventListener('click', openToc);
   document.querySelector('#close-settings')?.addEventListener('click', () => { settingsOpen = false; flushPendingSettingsApply(); render(); });
   document.querySelector('#done-settings')?.addEventListener('click', () => { settingsOpen = false; flushPendingSettingsApply(); render(); });
@@ -1546,13 +1716,17 @@ function setupNativeBack() {
   nativeApp.addListener('backButton', () => { navigateBack(); });
 }
 window.addEventListener('popstate', event => {
+  if (document.querySelector('.search-view')) { closeSearch(); return; }
   if (document.querySelector('.toc-popup')) { closeToc(); return; }
   if (settingsOpen) { settingsOpen = false; flushPendingSettingsApply(); render(); return; }
   if (view === 'reader') return;
   const id = event.state?.id || state.lastReaderId;
   if (id && state.books.some(book => book.id === id)) openReader(id, { push: false });
 });
-window.addEventListener('resize', () => { if (view === 'reader') { paginationCaches.clear(); positionedId = null; render(); } });
+window.addEventListener('resize', () => {
+  if (searchViewportLock || document.querySelector('.search-view')) return;
+  if (view === 'reader') { paginationCaches.clear(); positionedId = null; render(); }
+});
 window.addEventListener('pagehide', () => { try { saveState(activeBook()); } catch (_) {} });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { try { saveState(activeBook()); } catch (_) {} } });
 document.addEventListener('error', event => { const target = event.target; if (target instanceof HTMLImageElement && target.closest('.cover')) target.remove(); }, true);
