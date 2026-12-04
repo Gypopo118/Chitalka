@@ -1,4 +1,11 @@
 const STORAGE_KEY = 'chitalca-state-v1';
+const SETTINGS_KEY = 'chitalca-settings-v2';
+const SEEDED_KEY = 'chitalca-seeded-v2';
+const DB_NAME = 'chitalca-library';
+const DB_VERSION = 1;
+const BG_PRESETS = ['#1e2024', '#25221f', '#302d26', '#101820'];
+const BG_NAMES = { '#1e2024': 'графит', '#25221f': 'шоколад', '#302d26': 'тёмный графит', '#101820': 'полночь' };
+const CUSTOM_BG_DEFAULT = '#2b3038';
 const DEMO_BOOKS = [
   { id: 'demo-master', title: 'Мастер и Маргарита', author: 'Михаил Булгаков', format: 'FB2', progress: 63, text: `Глава первая\n\nНикогда не разговаривайте с неизвестными.\n\nОднажды весною, в час небывало жаркого заката, в Москве, на Патриарших прудах появились два гражданина. Первый из них — приблизительно сорока лет, одетый в серый летний костюм, был маленького роста, темноволос, упитан и лыс.\n\nВторой — молодой человек в клетчатом кепе — был плечист, рыжеват, с вихрастой копной волос.\n\nПисатель и редактор спорили о том, как человек распоряжается собственной судьбой. Вечер постепенно становился прохладным, а город зажигал первые огни.\n\nИ всё это было удивительно тихо, будто сама Москва ненадолго задержала дыхание.`, cover: 'gradient-gold', updated: Date.now() - 1000 * 60 * 17 },
   { id: 'demo-dune', title: 'Дюна', author: 'Фрэнк Герберт', format: 'EPUB', progress: 27, text: `Книга первая\n\nДюна\n\nВ начале был голос. И голос говорил о пустыне, о ветре, который шёл по песку, и о людях, научившихся слушать тишину.\n\nПол покинул комнату и подошёл к окну. За стеклом лежал холодный вечер. Он думал о дороге, которая ждала его, и о доме, который уже никогда не будет прежним.\n\nКаждое решение имеет цену. Но иногда цена бездействия оказывается ещё выше.`, cover: 'gradient-blue', updated: Date.now() - 1000 * 60 * 60 * 3 },
@@ -6,55 +13,185 @@ const DEMO_BOOKS = [
 ];
 
 const DEFAULT_STATE = {
-  books: DEMO_BOOKS,
-  settings: { fontSize: 19, lineHeight: 1.65, font: 'sans', bg: '#1e2024', text: '#f8ecd7', wordWrap: true, brightness: 0 },
+  books: [],
+  settings: { fontSize: 19, lineHeight: 1.65, font: 'sans', bg: '#1e2024', customBg: CUSTOM_BG_DEFAULT, text: '#f8ecd7', wordWrap: true, brightness: 0 },
   activeBookId: null,
   lastReaderId: null
 };
-let state = loadState();
-let view = state.activeBookId ? 'reader' : 'library';
+let state = { books: [], settings: { ...DEFAULT_STATE.settings }, activeBookId: null, lastReaderId: null, ready: false };
+let db = null;
+const loadedContent = new Set();
+const contentLoads = new Map();
+const paginationCaches = new Map();
+let view = 'library';
 let chromeVisible = false;
 let settingsOpen = false;
 let longPressId = null;
 let pressTimer = null;
 let settingsDebounceTimer = null;
+let colorSaveTimer = null;
 let swipeStart = null;
 let toastTimer = null;
 let readerPageIndex = 0;
 let positionedId = null;
-let paginationCache = null;
 let paginationRun = null;
 
 const app = document.querySelector('#app');
 const fileInput = document.querySelector('#file-input');
 
-function loadState() {
+function openDatabase() {
+  return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) { reject(new Error('IndexedDB недоступен')); return; }
+    let request;
+    try { request = indexedDB.open(DB_NAME, DB_VERSION); }
+    catch (error) { reject(error); return; }
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      ['books', 'covers', 'content'].forEach(store => { if (!database.objectStoreNames.contains(store)) database.createObjectStore(store, { keyPath: 'id' }); });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Не удалось открыть хранилище'));
+    request.onblocked = () => reject(new Error('Хранилище занято другим окном'));
+  });
+}
+function dbRequest(store, mode, action) {
+  return new Promise((resolve, reject) => {
+    if (!db) { reject(new Error('Хранилище недоступно')); return; }
+    let request;
+    try { request = action(db.transaction(store, mode).objectStore(store)); }
+    catch (error) { reject(error); return; }
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Ошибка хранилища'));
+  });
+}
+const dbGetAll = store => dbRequest(store, 'readonly', objectStore => objectStore.getAll());
+const dbGet = (store, key) => dbRequest(store, 'readonly', objectStore => objectStore.get(key));
+const dbPut = (store, value) => dbRequest(store, 'readwrite', objectStore => objectStore.put(value));
+function deleteBookRecord(id) {
+  const stores = ['books', 'covers', 'content'].filter(store => db?.objectStoreNames.contains(store));
+  if (!stores.length) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(stores, 'readwrite');
+    stores.forEach(store => transaction.objectStore(store).delete(id));
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('Ошибка удаления'));
+    transaction.onabort = () => reject(transaction.error || new Error('Ошибка удаления'));
+  });
+}
+function requestPersistentStorage() {
+  try { navigator.storage?.persist?.().catch(() => {}); } catch (_) {}
+}
+function bookMetaRecord(book) {
+  return {
+    id: book.id,
+    title: book.title,
+    author: book.author || '',
+    format: book.format || '',
+    progress: book.progress || 0,
+    pageIndex: book.pageIndex ?? null,
+    updated: book.updated || Date.now(),
+    cover: book.cover || null
+  };
+}
+async function persistBookMeta(book) { await dbPut('books', bookMetaRecord(book)); }
+function persistBook(book) {
+  if (!db) return Promise.reject(new Error('Хранилище недоступно'));
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(['books', 'content', 'covers'], 'readwrite');
+    transaction.objectStore('books').put(bookMetaRecord(book));
+    transaction.objectStore('content').put({ id: book.id, text: book.text || '', html: book.html || '', notes: book.notes || null, toc: book.toc || null });
+    if (book.coverData) transaction.objectStore('covers').put({ id: book.id, data: book.coverData });
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error || new Error('Ошибка сохранения'));
+    transaction.onabort = () => reject(transaction.error || new Error('Ошибка сохранения'));
+  });
+}
+function isHexColor(value) { return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value); }
+function bgLabel(color) { return BG_NAMES[color] || 'свой цвет'; }
+function readLocalState() {
+  let settings = { ...DEFAULT_STATE.settings };
+  let activeBookId = null;
+  let lastReaderId = null;
+  let legacyBooks = [];
+  let legacyRaw = null;
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (saved) {
-      const next = { ...DEFAULT_STATE, ...saved, settings: { ...DEFAULT_STATE.settings, ...(saved.settings || {}) } };
-      if (!['#ffffff', '#fff7ea', '#f8ecd7', '#f0dfc3', '#e1c9a6'].includes(next.settings.text)) next.settings.text = '#f8ecd7';
-      return next;
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      const saved = JSON.parse(raw);
+      settings = { ...settings, ...(saved?.settings || {}) };
+      activeBookId = saved?.activeBookId || null;
+      lastReaderId = saved?.lastReaderId || null;
     }
   } catch (_) {}
-  return typeof structuredClone === 'function' ? structuredClone(DEFAULT_STATE) : JSON.parse(JSON.stringify(DEFAULT_STATE));
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      legacyRaw = raw;
+      const saved = JSON.parse(raw);
+      if (!localStorage.getItem(SETTINGS_KEY)) {
+        settings = { ...settings, ...(saved?.settings || {}) };
+        activeBookId = saved?.activeBookId || null;
+        lastReaderId = saved?.lastReaderId || null;
+      }
+      if (Array.isArray(saved?.books)) legacyBooks = saved.books;
+    }
+  } catch (_) {}
+  if (!['#ffffff', '#fff7ea', '#f8ecd7', '#f0dfc3', '#e1c9a6'].includes(settings.text)) settings.text = '#f8ecd7';
+  if (settings.bg === '#f0eadc' || !isHexColor(settings.bg)) settings.bg = DEFAULT_STATE.settings.bg;
+  if (!isHexColor(settings.customBg)) settings.customBg = BG_PRESETS.includes(settings.bg) ? CUSTOM_BG_DEFAULT : settings.bg;
+  return { settings, activeBookId, lastReaderId, legacyBooks, legacyRaw, hadLegacy: !!legacyRaw };
 }
-function isQuotaError(err) { return !!err && (err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014); }
-function stripImages(html) { return (html || '').replace(/<img\b[^>]*>/gi, ''); }
-function saveState() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); return; }
-  catch (err) {
-    if (!isQuotaError(err)) return;
-    try {
-      const slim = { ...state, books: state.books.map(book => (book.html || book.coverData ? { ...book, html: book.html ? stripImages(book.html) : book.html, coverData: undefined } : book)) };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
-      console.warn('chitalca: localStorage full, images dropped, text and progress saved');
-      return;
-    } catch (_) {}
-    showToast('Мало места на устройстве: позиция может не сохраниться');
+async function migrateLegacyState(local) {
+  const existing = new Set((await dbGetAll('books')).map(meta => meta.id));
+  for (const book of local.legacyBooks) {
+    if (!book?.id) continue;
+    if (existing.has(book.id)) {
+      if (!local.legacyRaw) continue;
+      const content = await dbGet('content', book.id);
+      const cover = book.coverData ? await dbGet('covers', book.id) : true;
+      if (content && cover) continue;
+    }
+    await persistBook(book);
+  }
+  if (local.legacyRaw) {
+    try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    try { localStorage.setItem(SEEDED_KEY, '1'); } catch (_) {}
   }
 }
+function saveState(book) {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ settings: state.settings, activeBookId: state.activeBookId, lastReaderId: state.lastReaderId }));
+  } catch (_) {}
+  if (!db) { saveLegacyFallback(); return; }
+  if (book) persistBookMeta(book).catch(error => console.warn('chitalca: не удалось сохранить прогресс', error));
+}
+function saveLegacyFallback() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+  catch (_) { showToast('Мало места на устройстве: позиция может не сохраниться'); }
+}
 function activeBook() { return state.books.find(book => book.id === state.activeBookId) || state.books[0]; }
+async function ensureBookContent(id) {
+  const book = state.books.find(item => item.id === id);
+  if (!book || loadedContent.has(id)) return;
+  if (!db) { loadedContent.add(id); return; }
+  if (contentLoads.has(id)) { await contentLoads.get(id); return; }
+  const load = (async () => {
+    try {
+      const record = await dbGet('content', id);
+      if (record) {
+        book.text = record.text || '';
+        book.html = record.html || '';
+        book.notes = record.notes || null;
+        book.toc = record.toc || null;
+      }
+    } catch (error) {
+      console.warn('chitalca: не удалось загрузить текст книги', error);
+    }
+    loadedContent.add(id);
+  })();
+  contentLoads.set(id, load);
+  try { await load; } finally { contentLoads.delete(id); }
+}
 function escapeHTML(value = '') { return value.replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char])); }
 function formatDate(ts) {
   const minutes = Math.round((Date.now() - ts) / 60000);
@@ -69,15 +206,80 @@ function showToast(message) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2400);
 }
 function coverMarkup(book) {
-  if (book.coverData) return `<div class="cover"><img class="cover-art" src="${book.coverData}" alt="Обложка: ${escapeHTML(book.title)}"></div>`;
+  if (book.coverData) return `<div class="cover placeholder"><img class="cover-art" src="${book.coverData}" alt="Обложка: ${escapeHTML(book.title)}"></div>`;
   return `<div class="cover ${book.cover || 'placeholder'}" aria-label="Нет обложки"></div>`;
 }
 function render() {
+  if (!state.ready) { app.innerHTML = '<div class="boot-screen"><span class="reader-spinner"></span></div>'; return; }
   document.documentElement.classList.toggle('reader-open', view === 'reader');
   app.innerHTML = view === 'reader' && activeBook() ? renderReader() : renderLibrary();
   if (settingsOpen) app.insertAdjacentHTML('beforeend', renderSettings());
   bindEvents();
   if (view === 'reader') requestAnimationFrame(ensurePagination);
+}
+async function init() {
+  const local = readLocalState();
+  state.settings = local.settings;
+  state.activeBookId = local.activeBookId;
+  state.lastReaderId = local.lastReaderId;
+  let dbReady = false;
+  try {
+    db = await openDatabase();
+    dbReady = true;
+    requestPersistentStorage();
+  } catch (error) {
+    db = null;
+    console.warn('chitalca: постоянное хранилище недоступно, используется localStorage', error);
+  }
+  if (dbReady) {
+    try {
+      try { await migrateLegacyState(local); }
+      catch (error) { console.warn('chitalca: миграция библиотеки не завершена', error); }
+      const metas = await dbGetAll('books');
+      const covers = new Map((await dbGetAll('covers')).map(row => [row.id, row.data]));
+      state.books = metas.map(meta => ({ ...meta, coverData: covers.get(meta.id) || null }));
+    } catch (error) {
+      console.warn('chitalca: не удалось прочитать библиотеку', error);
+      state.books = [];
+    }
+    const known = new Set(state.books.map(book => book.id));
+    for (const book of local.legacyBooks) {
+      if (!book?.id || known.has(book.id)) continue;
+      state.books.push(book);
+      loadedContent.add(book.id);
+      if (dbReady) persistBook(book).catch(error => console.warn('chitalca: не удалось сохранить старую книгу', error));
+    }
+  } else {
+    state.books = Array.isArray(local.legacyBooks) ? local.legacyBooks.slice() : [];
+    state.books.forEach(book => loadedContent.add(book.id));
+  }
+  let seeded = false;
+  try { seeded = !!localStorage.getItem(SEEDED_KEY); } catch (_) {}
+  if (!state.books.length && !local.hadLegacy && !seeded) {
+    state.books = typeof structuredClone === 'function' ? structuredClone(DEMO_BOOKS) : JSON.parse(JSON.stringify(DEMO_BOOKS));
+    state.books.forEach(book => loadedContent.add(book.id));
+    if (dbReady) {
+      for (const book of state.books) {
+        try { await persistBook(book); }
+        catch (error) { console.warn('chitalca: не удалось сохранить стартовую книгу', error); }
+      }
+    }
+    try { localStorage.setItem(SEEDED_KEY, '1'); } catch (_) {}
+  }
+  state.ready = true;
+  if (!state.books.some(book => book.id === state.activeBookId)) state.activeBookId = null;
+  if (!state.books.some(book => book.id === state.lastReaderId)) state.lastReaderId = null;
+  view = state.activeBookId ? 'reader' : 'library';
+  if (view === 'reader') { readerPageIndex = activeBook()?.pageIndex ?? 0; positionedId = null; }
+  render();
+  if (view === 'reader' && state.activeBookId) {
+    await ensureBookContent(state.activeBookId);
+    if (state.activeBookId) {
+      readerPageIndex = activeBook()?.pageIndex ?? 0;
+      positionedId = null;
+      render();
+    }
+  }
 }
 function renderLibrary() {
   const books = [...state.books].sort((a, b) => b.updated - a.updated);
@@ -103,30 +305,31 @@ function renderBookCard(book) {
 function renderReader() {
   const book = activeBook();
   const settings = state.settings;
-  const isHtml = !!book.html;
-  const pages = paginationCache?.id === book.id ? paginationCache.pages : fallbackPages(book);
-  const pageIndex = Math.min(Math.max(readerPageIndex, 0), pages.length - 1);
-  const progress = book.pageIndex == null ? Math.round(book.progress || 0) : (pages.length <= 1 ? 100 : Math.round((pageIndex / (pages.length - 1)) * 100));
+  const loaded = loadedContent.has(book.id);
+  const cache = currentPagination(book);
+  const isHtml = loaded && !!book.html;
+  const pages = cache?.pages || [''];
+  const pageIndex = cache ? Math.min(Math.max(readerPageIndex, 0), pages.length - 1) : 0;
+  const progress = cache && pages.length ? (pages.length <= 1 ? 100 : Math.round((pageIndex / (pages.length - 1)) * 100)) : Math.round(book.progress || 0);
   const raw = pages[pageIndex] || '';
-  const paragraphs = isHtml ? raw : formatPage(raw, pageIndex === 0);
-  const positioning = positionedId !== book.id && book.pageIndex != null && book.pageIndex > 0;
+  const paragraphs = !loaded || !raw ? '' : (isHtml ? raw : formatPage(raw, pageIndex === 0));
+  const waiting = !loaded || !cache;
   return `<main class="app-shell reader ${chromeVisible ? 'chrome-visible' : ''}" style="--reader-size:${settings.fontSize}px;--reader-lh:${settings.lineHeight};--reader-bg:${settings.bg};--reader-text:${settings.text};--reader-font:${settings.font === 'serif' ? 'Georgia, serif' : 'Arial, sans-serif'}">
     <section class="reader-stage" id="reader-stage"><div class="reader-copy ${settings.wordWrap ? 'word-wrap' : ''}" id="reader-copy">${paragraphs}</div></section>
-    ${positioning ? '<div class="reader-loading" aria-hidden="true"><span class="reader-spinner"></span></div>' : ''}
-    <div class="reader-chrome"><header class="reader-topbar"><button class="back-btn" id="back-library" aria-label="Назад в библиотеку"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button><div class="reader-title">${escapeHTML(book.title)}</div></header><footer class="reader-bottom"><button class="settings-pill" id="open-settings">Настройки</button></footer></div>
+    ${waiting ? '<div class="reader-loading" aria-hidden="true"><span class="reader-spinner"></span></div>' : ''}
+    <div class="reader-chrome"><header class="reader-topbar"><button class="back-btn" id="back-library" aria-label="Назад в библиотеку"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button><div class="reader-title">${escapeHTML(book.title)}</div></header><footer class="reader-bottom"><button class="settings-pill" id="open-settings">Настройки</button><button class="toc-pill" id="open-toc" aria-label="Оглавление"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button></footer></div>
     <div class="page-progress">${progress}%</div>
     <div class="brightness-indicator" id="brightness-indicator">☀ ${Math.round((1 - settings.brightness) * 100)}%</div><div class="brightness-overlay" style="opacity:${settings.brightness}"></div>
   </main>`;
 }
 function renderSettings() {
   const s = state.settings;
-  const bgOptions = ['#1e2024', '#25221f', '#302d26', '#101820', '#f0eadc'];
   return `<div class="modal-backdrop" id="settings-backdrop"><section class="settings-modal" role="dialog" aria-modal="true" aria-label="Настройки чтения">
     <header class="modal-head"><h2>Настройки чтения</h2><button class="close-btn" id="close-settings" aria-label="Закрыть">×</button></header>
     <div class="setting-block"><div class="setting-label"><span>Размер шрифта</span><span class="setting-caption">${s.fontSize}px</span></div><div class="size-control"><button class="round-control" id="font-minus">−</button><input class="font-number" id="font-size" type="number" min="10" max="34" value="${s.fontSize}" aria-label="Размер шрифта"><button class="round-control" id="font-plus">+</button></div></div>
     <div class="setting-block"><div class="setting-label"><span>Расстояние между строк</span><span class="setting-caption">${Number(s.lineHeight).toFixed(2)}</span></div><div class="size-control"><button class="round-control" id="lh-minus">−</button><input class="font-number" id="line-height" type="number" min="1.2" max="2.4" step="0.05" value="${s.lineHeight}" aria-label="Расстояние между строк"><button class="round-control" id="lh-plus">+</button></div></div>
-    <div class="setting-block"><div class="setting-label"><span>Фон страницы</span><span class="setting-caption">графит</span></div><div class="swatches">${bgOptions.map(color => `<button class="swatch ${s.bg === color ? 'active' : ''}" data-bg="${color}" style="background:${color}" aria-label="Цвет ${color}"></button>`).join('')}<input class="custom-color" id="custom-color" type="color" value="${s.bg}" aria-label="Свой цвет"></div></div>
-    <div class="setting-block"><div class="setting-label"><span>Цвет текста</span><span class="setting-caption">от белого к молочному</span></div><div class="swatches"><button class="swatch ${s.text === '#ffffff' ? 'active' : ''}" data-text="#ffffff" style="background:#ffffff" aria-label="Чисто белый"></button><button class="swatch ${s.text === '#fff7ea' ? 'active' : ''}" data-text="#fff7ea" style="background:#fff7ea" aria-label="Слоновая кость"></button><button class="swatch ${s.text === '#f8ecd7' ? 'active' : ''}" data-text="#f8ecd7" style="background:#f8ecd7" aria-label="Молочный"></button><button class="swatch ${s.text === '#f0dfc3' ? 'active' : ''}" data-text="#f0dfc3" style="background:#f0dfc3" aria-label="Светло-бежевый"></button><button class="swatch ${s.text === '#e1c9a6' ? 'active' : ''}" data-text="#e1c9a6" style="background:#e1c9a6" aria-label="Тёмно-бежевый"></button></div></div>
+    <div class="setting-block"><div class="setting-label"><span>Фон страницы</span><span class="setting-caption" data-bg-caption>${bgLabel(s.bg)}</span></div><div class="swatches">${BG_PRESETS.map(color => `<button type="button" class="swatch ${s.bg === color ? 'active' : ''}" data-bg="${color}" style="background:${color}" aria-label="${BG_NAMES[color]}"></button>`).join('')}<label class="swatch custom-swatch ${s.bg === s.customBg && !BG_PRESETS.includes(s.bg) ? 'active' : ''}" aria-label="Свой цвет"><input class="custom-color" id="custom-color" type="color" value="${s.customBg || CUSTOM_BG_DEFAULT}" aria-label="Выбрать свой цвет"></label></div></div>
+    <div class="setting-block"><div class="setting-label"><span>Цвет текста</span><span class="setting-caption">от белого к молочному</span></div><div class="swatches"><button type="button" class="swatch ${s.text === '#ffffff' ? 'active' : ''}" data-text="#ffffff" style="background:#ffffff" aria-label="Чисто белый"></button><button type="button" class="swatch ${s.text === '#fff7ea' ? 'active' : ''}" data-text="#fff7ea" style="background:#fff7ea" aria-label="Слоновая кость"></button><button type="button" class="swatch ${s.text === '#f8ecd7' ? 'active' : ''}" data-text="#f8ecd7" style="background:#f8ecd7" aria-label="Молочный"></button><button type="button" class="swatch ${s.text === '#f0dfc3' ? 'active' : ''}" data-text="#f0dfc3" style="background:#f0dfc3" aria-label="Светло-бежевый"></button><button type="button" class="swatch ${s.text === '#e1c9a6' ? 'active' : ''}" data-text="#e1c9a6" style="background:#e1c9a6" aria-label="Тёмно-бежевый"></button></div></div>
     <div class="setting-block"><div class="setting-label"><span>Шрифт</span><span class="setting-caption">${s.font === 'serif' ? 'с засечками' : 'без засечек'}</span></div><div class="font-options"><button class="font-option sans ${s.font === 'sans' ? 'active' : ''}" data-font="sans">Aa <small>Arial · без засечек</small></button><button class="font-option serif ${s.font === 'serif' ? 'active' : ''}" data-font="serif">Aa <small>Georgia · с засечками</small></button></div></div>
     <div class="setting-block toggle-row"><div><div class="setting-label">Переносить по словам</div><div class="setting-caption">Целые слова не разрываются на строках</div></div><label class="toggle"><input id="word-wrap" type="checkbox" ${s.wordWrap ? 'checked' : ''}><span class="toggle-track"></span></label></div>
     <div class="setting-block file-note">Свайп вверх/вниз в тексте меняет яркость только внутри приложения. После выхода она вернётся к системной.</div><button class="modal-done" id="done-settings">Готово</button>
@@ -134,13 +337,167 @@ function renderSettings() {
 }
 function plural(n, one, few, many) { const m = n % 10, h = n % 100; return m === 1 && h !== 11 ? one : m >= 2 && m <= 4 && (h < 10 || h >= 20) ? few : many; }
 function clampLineHeight(value) { return Math.min(2.4, Math.max(1.2, Math.round((Number(value) || 1.65) * 20) / 20)); }
-function openReader(id) {
+function openReader(id, { push = true } = {}) {
   const book = state.books.find(item => item.id === id); if (!book) return;
-  const pages = paginationCache?.id === id ? paginationCache.pages : fallbackPages(book); readerPageIndex = book.pageIndex ?? 0; positionedId = id;
-  state.activeBookId = id; state.lastReaderId = id; book.updated = Date.now(); saveState(); view = 'reader'; chromeVisible = false; longPressId = null; history.pushState({ view: 'reader', id }, '', `#reader-${id}`); render();
+  readerPageIndex = book.pageIndex ?? 0;
+  positionedId = null;
+  state.activeBookId = id; state.lastReaderId = id; book.updated = Date.now(); saveState(book); view = 'reader'; chromeVisible = false; longPressId = null;
+  if (push) history.pushState({ view: 'reader', id }, '', `#reader-${id}`);
+  else history.replaceState({ view: 'reader', id }, '', `#reader-${id}`);
+  render();
+  if (!loadedContent.has(id)) {
+    ensureBookContent(id).then(() => {
+      if (state.activeBookId !== id) return;
+      readerPageIndex = book.pageIndex ?? 0;
+      positionedId = null;
+      render();
+    });
+  }
 }
-function openLibrary() { state.activeBookId = null; positionedId = null; saveState(); view = 'library'; settingsOpen = false; chromeVisible = false; history.pushState({ view: 'library' }, '', '#library'); render(); }
-function updateSetting(key, value) { state.settings[key] = value; saveState(); render(); }
+function openLibrary({ push = true } = {}) {
+  state.activeBookId = null; positionedId = null; saveState(); view = 'library'; settingsOpen = false; chromeVisible = false;
+  if (push) history.pushState({ view: 'library' }, '', '#library');
+  else history.replaceState({ view: 'library' }, '', '#library');
+  render();
+}
+function minimizeApp() {
+  const nativeApp = window.Capacitor?.Plugins?.App;
+  if (nativeApp && typeof nativeApp.minimizeApp === 'function') {
+    try { nativeApp.minimizeApp().catch(() => {}); } catch (_) {}
+  }
+}
+function navigateBack() {
+  if (document.querySelector('.toc-popup')) { closeToc(); return true; }
+  if (settingsOpen) { settingsOpen = false; flushPendingSettingsApply(); render(); return true; }
+  if (view === 'reader') { minimizeApp(); return true; }
+  if (state.lastReaderId && state.books.some(book => book.id === state.lastReaderId)) { openReader(state.lastReaderId, { push: false }); return true; }
+  minimizeApp();
+  return false;
+}
+function paintReaderColors() {
+  const reader = document.querySelector('.reader');
+  if (!reader) return;
+  reader.style.setProperty('--reader-bg', state.settings.bg);
+  reader.style.setProperty('--reader-text', state.settings.text);
+}
+function updateBackgroundSelection() {
+  document.querySelectorAll('[data-bg]').forEach(btn => btn.classList.toggle('active', btn.dataset.bg === state.settings.bg));
+  const custom = document.querySelector('.custom-swatch');
+  if (custom) custom.classList.toggle('active', state.settings.bg === state.settings.customBg && !BG_PRESETS.includes(state.settings.bg));
+  const caption = document.querySelector('[data-bg-caption]');
+  if (caption) caption.textContent = bgLabel(state.settings.bg);
+}
+function updateTextSelection() {
+  document.querySelectorAll('[data-text]').forEach(btn => btn.classList.toggle('active', btn.dataset.text === state.settings.text));
+}
+function saveSettingsSoon() {
+  if (colorSaveTimer) clearTimeout(colorSaveTimer);
+  colorSaveTimer = setTimeout(() => { colorSaveTimer = null; saveState(); }, 180);
+}
+function setBackground(value) {
+  state.settings.bg = value;
+  paintReaderColors();
+  updateBackgroundSelection();
+  saveState();
+}
+function setCustomBackground(value, persist) {
+  state.settings.customBg = value;
+  state.settings.bg = value;
+  const input = document.querySelector('#custom-color');
+  if (input && input.value !== value) input.value = value;
+  paintReaderColors();
+  updateBackgroundSelection();
+  if (persist) saveState(); else saveSettingsSoon();
+}
+function setTextColor(value) {
+  state.settings.text = value;
+  paintReaderColors();
+  updateTextSelection();
+  saveState();
+}
+function tocEntriesFor(book) {
+  if (!book) return [];
+  if (Array.isArray(book.toc) && book.toc.length) return book.toc;
+  if (!book.html) return [];
+  const cache = paginationCaches.get(book.id);
+  if (!cache) return [];
+  const holder = document.createElement('div');
+  const found = [];
+  cache.pages.forEach((html, page) => {
+    holder.innerHTML = html;
+    holder.querySelectorAll('h1,h2,h3,h4').forEach(heading => {
+      const title = heading.textContent.trim().replace(/\s+/g, ' ');
+      if (title) found.push({ title, tag: Number(heading.tagName[1]) || 1, page });
+    });
+  });
+  const minTag = found.length ? Math.min(...found.map(item => item.tag)) : 1;
+  return found.map(item => ({ title: item.title, level: Math.max(0, item.tag - minTag), page: item.page }));
+}
+function resolveTocPage(book, entry) {
+  if (entry.page != null) return entry.page;
+  const cache = paginationCaches.get(book.id);
+  if (!cache) return null;
+  if (entry.anchor && cache.tocPages && cache.tocPages[entry.anchor] != null) return cache.tocPages[entry.anchor];
+  if (entry.anchor) {
+    const needle = `data-toc="${entry.anchor}"`;
+    const index = cache.pages.findIndex(html => html.includes(needle));
+    if (index >= 0) return index;
+  }
+  const title = (entry.title || '').trim();
+  if (title) {
+    const index = cache.pages.findIndex(html => htmlToText(html).includes(title));
+    if (index >= 0) return index;
+  }
+  return null;
+}
+function goToPage(page) {
+  const book = activeBook();
+  const cache = paginationCaches.get(book.id);
+  if (!book || !cache) return;
+  const index = Math.max(0, Math.min(cache.pages.length - 1, page));
+  readerPageIndex = index;
+  book.pageIndex = index;
+  book.progress = cache.pages.length <= 1 ? 100 : Math.round((index / (cache.pages.length - 1)) * 100);
+  book.updated = Date.now();
+  saveState(book);
+  render();
+}
+function closeToc() {
+  document.querySelector('.toc-popup')?.remove();
+}
+function openToc() {
+  const book = activeBook();
+  const entries = tocEntriesFor(book);
+  if (!entries.length) { showToast('В этой книге нет оглавления'); return; }
+  const resolved = entries.map(entry => ({ ...entry, page: resolveTocPage(book, entry) }));
+  let currentIndex = -1;
+  resolved.forEach((entry, index) => { if (entry.page != null && entry.page <= readerPageIndex) currentIndex = index; });
+  closeToc();
+  const overlay = document.createElement('div');
+  overlay.className = 'toc-popup';
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'Оглавление');
+  const items = resolved.map((entry, index) => {
+    const level = Math.min(Math.max(Number(entry.level) || 0, 0), 4);
+    const classes = `toc-item${index === currentIndex ? ' current' : ''}`;
+    const missing = entry.page == null ? ' data-missing="true"' : '';
+    return `<button type="button" class="${classes}" data-toc-index="${index}" data-level="${level}"${missing}>${escapeHTML(entry.title)}</button>`;
+  }).join('');
+  overlay.innerHTML = `<section class="toc-sheet"><header class="toc-head"><h2>Оглавление</h2><button type="button" class="toc-close" aria-label="Закрыть">×</button></header><div class="toc-list">${items}</div></section>`;
+  document.querySelector('#app').appendChild(overlay);
+  requestAnimationFrame(() => overlay.querySelector('.toc-item.current')?.scrollIntoView({ block: 'center' }));
+  overlay.addEventListener('click', event => {
+    if (event.target === overlay || event.target.closest('.toc-close')) { closeToc(); return; }
+    const item = event.target.closest('.toc-item');
+    if (!item) return;
+    const entry = resolved[Number(item.dataset.tocIndex)];
+    if (!entry) return;
+    if (entry.page == null) { showToast('Не удалось найти эту главу'); return; }
+    closeToc();
+    goToPage(entry.page);
+  });
+}
 function scheduleSettingsApply() {
   if (settingsDebounceTimer != null) clearTimeout(settingsDebounceTimer);
   settingsDebounceTimer = setTimeout(() => { settingsDebounceTimer = null; saveState(); requestAnimationFrame(ensurePagination); }, 400);
@@ -332,10 +689,19 @@ function bindEvents() {
     card.addEventListener('pointerup', () => clearTimeout(pressTimer)); card.addEventListener('pointerleave', () => clearTimeout(pressTimer));
     card.addEventListener('click', event => { if (event.target.closest('button') || longPressId) return; openReader(id); });
   });
-  document.querySelectorAll('.confirm-delete').forEach(btn => btn.addEventListener('click', () => { state.books = state.books.filter(book => book.id !== btn.dataset.bookId); if (state.activeBookId === btn.dataset.bookId) state.activeBookId = null; saveState(); longPressId = null; render(); showToast('Книга удалена из библиотеки'); }));
+  document.querySelectorAll('.confirm-delete').forEach(btn => btn.addEventListener('click', () => {
+    const id = btn.dataset.bookId;
+    state.books = state.books.filter(book => book.id !== id);
+    if (state.activeBookId === id) state.activeBookId = null;
+    paginationCaches.delete(id);
+    loadedContent.delete(id);
+    deleteBookRecord(id).catch(error => console.warn('chitalca: не удалось удалить книгу из хранилища', error));
+    saveState(); longPressId = null; render(); showToast('Книга удалена из библиотеки');
+  }));
   document.querySelectorAll('.cancel-delete').forEach(btn => btn.addEventListener('click', () => { longPressId = null; render(); }));
-  document.querySelector('#back-library')?.addEventListener('click', openLibrary);
+  document.querySelector('#back-library')?.addEventListener('click', () => openLibrary());
   document.querySelector('#open-settings')?.addEventListener('click', () => { settingsOpen = true; render(); });
+  document.querySelector('#open-toc')?.addEventListener('click', openToc);
   document.querySelector('#close-settings')?.addEventListener('click', () => { settingsOpen = false; flushPendingSettingsApply(); render(); });
   document.querySelector('#done-settings')?.addEventListener('click', () => { settingsOpen = false; flushPendingSettingsApply(); render(); });
   document.querySelector('#settings-backdrop')?.addEventListener('click', e => { if (e.target.id === 'settings-backdrop') { settingsOpen = false; flushPendingSettingsApply(); render(); } });
@@ -345,9 +711,11 @@ function bindEvents() {
   document.querySelector('#lh-minus')?.addEventListener('click', () => setLineHeightDebounced(clampLineHeight(state.settings.lineHeight - 0.05)));
   document.querySelector('#lh-plus')?.addEventListener('click', () => setLineHeightDebounced(clampLineHeight(state.settings.lineHeight + 0.05)));
   document.querySelector('#line-height')?.addEventListener('change', e => setLineHeightDebounced(clampLineHeight(e.target.value)));
-  document.querySelectorAll('[data-bg]').forEach(btn => btn.addEventListener('click', () => updateSetting('bg', btn.dataset.bg)));
-  document.querySelector('#custom-color')?.addEventListener('input', e => updateSetting('bg', e.target.value));
-  document.querySelectorAll('[data-text]').forEach(btn => btn.addEventListener('click', () => updateSetting('text', btn.dataset.text)));
+  document.querySelectorAll('[data-bg]').forEach(btn => btn.addEventListener('click', () => setBackground(btn.dataset.bg)));
+  const customColor = document.querySelector('#custom-color');
+  customColor?.addEventListener('input', e => setCustomBackground(e.target.value, false));
+  customColor?.addEventListener('change', e => setCustomBackground(e.target.value, true));
+  document.querySelectorAll('[data-text]').forEach(btn => btn.addEventListener('click', () => setTextColor(btn.dataset.text)));
   document.querySelectorAll('[data-font]').forEach(btn => btn.addEventListener('click', () => setFontDebounced(btn.dataset.font)));
   document.querySelector('#word-wrap')?.addEventListener('change', e => setWordWrapDebounced(e.target.checked));
   const stage = document.querySelector('#reader-stage');
@@ -466,11 +834,21 @@ function paginationKey() {
   const availableHeight = Math.max(80, stage.clientHeight - parseFloat(getComputedStyle(stage).paddingTop) - parseFloat(getComputedStyle(stage).paddingBottom));
   return [book.id, book.html ? book.html.length : (book.text || '').length, style.width, style.fontFamily, style.fontSize, style.fontWeight, style.lineHeight, state.settings.wordWrap, availableHeight].join('|');
 }
+function layoutSignature() {
+  return [window.innerWidth, window.innerHeight, state.settings.fontSize, state.settings.lineHeight, state.settings.font, state.settings.wordWrap].join('|');
+}
+function currentPagination(book) {
+  const cache = paginationCaches.get(book.id);
+  return cache && cache.env === layoutSignature() ? cache : null;
+}
 function ensurePagination() {
-  if (view !== 'reader' || !activeBook()) return;
+  if (view !== 'reader') return;
+  const book = activeBook();
+  if (!book || !loadedContent.has(book.id)) return;
   const key = paginationKey();
   if (!key) return;
-  if (paginationCache?.key === key) return;
+  const cache = paginationCaches.get(book.id);
+  if (cache?.key === key) return;
   if (paginationRun) {
     if (paginationRun.key === key) return;
     paginationRun.cancelled = true;
@@ -494,10 +872,22 @@ function startPaginationRun(key) {
     blockIndex: 0, parts: [], partIndex: 0,
     stack: [],
     tokens: book.html ? null : tokenizeText(book.text || 'У этой книги пока не удалось извлечь текст. Попробуйте открыть её ещё раз или использовать другой файл.'),
-    tokenIndex: 0, page: ''
+    tokenIndex: 0, page: '', tocPages: {}
   };
   const fits = parts => { measure.innerHTML = parts.join(''); return measure.scrollHeight <= availableHeight; };
-  const flush = () => { if (run.current.length) { run.pages.push(run.current.join('')); run.current = []; } };
+  const isMarker = part => /^<span class="toc-marker"/.test(part);
+  const flush = (final = false) => {
+    if (!run.current.length) return;
+    const carry = [];
+    if (!final) while (run.current.length && isMarker(run.current[run.current.length - 1])) carry.unshift(run.current.pop());
+    const html = run.current.join('');
+    if (html) {
+      const pageIndex = run.pages.length;
+      for (const match of html.matchAll(/data-toc="([^"]+)"/g)) run.tocPages[match[1]] = pageIndex;
+      run.pages.push(html);
+    }
+    run.current = carry;
+  };
   const stepHtml = () => {
     if (run.stack.length) {
       const task = run.stack.pop();
@@ -532,7 +922,7 @@ function startPaginationRun(key) {
       run.partIndex = 0;
       return true;
     }
-    flush();
+    flush(true);
     return false;
   };
   const stepTxt = () => {
@@ -550,9 +940,15 @@ function startPaginationRun(key) {
   const finish = () => {
     measure.remove();
     if (paginationKey() !== key) { paginationRun = null; ensurePagination(); return; }
-    paginationCache = { id: book.id, key, pages: run.pages.length ? run.pages : [book.html ? '' : ''] };
-    if (positionedId !== book.id) { positionedId = book.id; if (book.pageIndex != null) readerPageIndex = Math.min(Math.max(book.pageIndex, 0), paginationCache.pages.length - 1); else if (book.progress) readerPageIndex = pageIndexForProgress(paginationCache.pages.map(part => book.html ? htmlToText(part).length : part.length), book.progress); }
-    readerPageIndex = Math.min(readerPageIndex, paginationCache.pages.length - 1);
+    const pages = run.pages.length ? run.pages : [book.html ? '' : ''];
+    paginationCaches.set(book.id, { id: book.id, key, pages, env: layoutSignature(), tocPages: run.tocPages });
+    while (paginationCaches.size > 8) {
+      const oldest = paginationCaches.keys().next().value;
+      if (oldest === book.id) break;
+      paginationCaches.delete(oldest);
+    }
+    if (positionedId !== book.id) { positionedId = book.id; if (book.pageIndex != null) readerPageIndex = Math.min(Math.max(book.pageIndex, 0), pages.length - 1); else if (book.progress) readerPageIndex = pageIndexForProgress(pages.map(part => book.html ? htmlToText(part).length : part.length), book.progress); }
+    readerPageIndex = Math.min(readerPageIndex, pages.length - 1);
     paginationRun = null;
     render();
   };
@@ -586,9 +982,9 @@ function startPaginationRun(key) {
   beginStepping();
 }
 function changePage(delta) {
-  const book = activeBook(); if (!book) return; const pages = paginationCache?.id === book.id ? paginationCache.pages : fallbackPages(book); const next = Math.max(0, Math.min(pages.length - 1, readerPageIndex + delta));
+  const book = activeBook(); if (!book) return; const pages = currentPagination(book)?.pages || fallbackPages(book); const next = Math.max(0, Math.min(pages.length - 1, readerPageIndex + delta));
   if (next === readerPageIndex) { showToast(delta > 0 ? 'Это последняя страница' : 'Это первая страница'); return; }
-  readerPageIndex = next; book.pageIndex = next; book.progress = pages.length <= 1 ? 100 : Math.round((next / (pages.length - 1)) * 100); book.updated = Date.now(); saveState(); render();
+  readerPageIndex = next; book.pageIndex = next; book.progress = pages.length <= 1 ? 100 : Math.round((next / (pages.length - 1)) * 100); book.updated = Date.now(); saveState(book); render();
 }
 function pageIndexForProgress(plainLengths, progress) {
   const total = plainLengths.reduce((sum, len) => sum + len, 0);
@@ -597,17 +993,76 @@ function pageIndexForProgress(plainLengths, progress) {
   return plainLengths.length - 1;
 }
 
-fileInput.addEventListener('change', async event => { const files = [...event.target.files]; for (const file of files) { try { const book = await importBook(file); state.books.push(book); saveState(); } catch (error) { showToast(error.message || 'Не удалось открыть файл'); } } fileInput.value = ''; render(); if (files.length) showToast(`${files.length} ${plural(files.length, 'книга добавлена', 'книги добавлены', 'книг добавлено')}`); });
+fileInput.addEventListener('change', async event => {
+  const files = [...event.target.files];
+  for (const file of files) {
+    try {
+      const book = await importBook(file);
+      state.books.push(book);
+      loadedContent.add(book.id);
+      if (db) {
+        try { await persistBook(book); }
+        catch (error) { console.warn('chitalca: не удалось сохранить книгу', error); showToast('Книга добавлена, но не сохранилась на устройстве'); }
+      }
+      saveState();
+    } catch (error) { showToast(error.message || 'Не удалось открыть файл'); }
+  }
+  fileInput.value = '';
+  render();
+  if (files.length) showToast(`${files.length} ${plural(files.length, 'книга добавлена', 'книги добавлены', 'книг добавлено')}`);
+});
+const RU_LETTER_FREQ = { 'о': 10.97, 'е': 8.45, 'а': 8.01, 'и': 7.35, 'н': 6.7, 'т': 6.26, 'с': 5.47, 'р': 4.73, 'в': 4.54, 'л': 4.4, 'к': 3.49, 'м': 3.21, 'д': 2.98, 'п': 2.81, 'у': 2.62, 'я': 2.01, 'ы': 1.9, 'ь': 1.74, 'г': 1.7, 'з': 1.65, 'б': 1.59, 'ч': 1.44, 'й': 1.21, 'х': 0.97, 'ж': 0.94, 'ш': 0.73, 'ю': 0.64, 'ц': 0.48, 'щ': 0.36, 'э': 0.32, 'ф': 0.26, 'ъ': 0.04, 'ё': 0.04 };
+function cyrillicScore(text) {
+  let letters = 0, weighted = 0, upper = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const lower = char.toLowerCase();
+    const frequency = RU_LETTER_FREQ[lower];
+    if (frequency === undefined) continue;
+    letters++;
+    weighted += frequency;
+    if (char !== lower) upper++;
+  }
+  if (letters < 4) return -1;
+  return weighted / letters - (upper / letters) * 12;
+}
+function detectUtf16(bytes) {
+  const sample = bytes.subarray(0, Math.min(bytes.length, 4096));
+  let evenZero = 0, oddZero = 0;
+  for (let i = 0; i < sample.length; i++) if (sample[i] === 0) { if (i % 2 === 0) evenZero++; else oddZero++; }
+  if (oddZero > sample.length * 0.2 && evenZero < sample.length * 0.05) return 'utf-16le';
+  if (evenZero > sample.length * 0.2 && oddZero < sample.length * 0.05) return 'utf-16be';
+  return null;
+}
+function decodeBytesSmart(bytes) {
+  if (!bytes || !bytes.length) return '';
+  if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  const utf16 = detectUtf16(bytes);
+  if (utf16) { try { return new TextDecoder(utf16).decode(bytes); } catch (_) {} }
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch (_) {
+    let cp1251 = '';
+    try { cp1251 = new TextDecoder('windows-1251').decode(bytes); } catch (_) {}
+    let koi8 = '';
+    try { koi8 = new TextDecoder('koi8-r').decode(bytes); } catch (_) {}
+    if (koi8 && cyrillicScore(koi8) > cyrillicScore(cp1251)) return koi8;
+    return cp1251;
+  }
+}
+async function fileTextSmart(file) { return decodeBytesSmart(new Uint8Array(await file.arrayBuffer())); }
 async function importBook(file) {
   const extension = file.name.split('.').pop().toLowerCase();
-  if (!['fb2', 'epub', 'txt', 'docx'].includes(extension)) throw new Error('Файл не поддерживается');
-  let title = file.name.replace(/\.[^.]+$/, ''), author = 'Импортированный файл', text = '', html = '', notes = null, coverData = null;
-  if (extension === 'txt') text = await file.text();
+  if (!['fb2', 'epub', 'txt', 'docx'].includes(extension)) {
+    throw new Error(extension === 'doc' ? 'Старый формат DOC не поддерживается — сохраните файл как DOCX' : 'Файл не поддерживается');
+  }
+  let title = file.name.replace(/\.[^.]+$/, ''), author = 'Импортированный файл', text = '', html = '', notes = null, coverData = null, toc = null;
+  if (extension === 'txt') text = await fileTextSmart(file);
   else if (extension === 'fb2') {
-    const raw = await file.text(); const xml = new DOMParser().parseFromString(raw, 'application/xml');
+    const raw = await fileTextSmart(file); const xml = new DOMParser().parseFromString(raw, 'application/xml');
     title = xml.querySelector('book-title')?.textContent || title;
     author = [xml.querySelector('first-name')?.textContent, xml.querySelector('last-name')?.textContent].filter(Boolean).join(' ') || author;
-    text = [...xml.querySelectorAll('body section, body')].map(node => node.textContent.trim()).join('\n\n');
     const binaries = {};
     [...xml.getElementsByTagName('binary')].forEach(bin => { const id = bin.getAttribute('id'); if (id) binaries[id] = { type: bin.getAttribute('content-type') || 'image/jpeg', data: bin.textContent.replace(/\s/g, '') }; });
     try {
@@ -619,7 +1074,10 @@ async function importBook(file) {
       }
     } catch (_) {}
     const bodies = [...xml.getElementsByTagName('body')].filter(body => !['notes', 'note'].includes(body.getAttribute('name')));
-    html = bodies.map(body => fb2BodyToHtml(body, binaries)).join('');
+    const tocEntries = [];
+    html = bodies.map(body => fb2BodyToHtml(body, binaries, tocEntries)).join('');
+    if (tocEntries.length) toc = tocEntries;
+    text = htmlToText(html);
     const noteBodies = [...xml.getElementsByTagName('body')].filter(body => ['notes', 'note'].includes(body.getAttribute('name')));
     if (noteBodies.length) {
       const noteIdFor = el => {
@@ -649,7 +1107,15 @@ async function importBook(file) {
     if (extension === 'docx') {
       const doc = entries.text['word/document.xml'] || ''; const xml = new DOMParser().parseFromString(doc, 'application/xml');
       const relsDoc = entries.text['word/_rels/document.xml.rels'] || ''; const relsXml = new DOMParser().parseFromString(relsDoc, 'application/xml');
-      html = docxToHtml(xml, relsXml, entries.img);
+      const coreDoc = entries.text['docProps/core.xml'] || '';
+      if (coreDoc) {
+        const coreXml = new DOMParser().parseFromString(coreDoc, 'application/xml');
+        title = coreXml.querySelector('title, dc\\:title')?.textContent || title;
+        author = coreXml.querySelector('creator, dc\\:creator')?.textContent || author;
+      }
+      const docx = docxToHtml(xml, relsXml, entries.img);
+      html = docx.html;
+      if (docx.toc.length) toc = docx.toc;
       text = htmlToText(html);
     } else {
       const container = entries.text['META-INF/container.xml'] || ''; const cxml = new DOMParser().parseFromString(container, 'application/xml');
@@ -657,22 +1123,57 @@ async function importBook(file) {
       const opf = entries.text[root] || ''; const opfXml = new DOMParser().parseFromString(opf, 'application/xml');
       title = opfXml.querySelector('dc\\:title, title')?.textContent || title; author = opfXml.querySelector('dc\\:creator, creator')?.textContent || author;
       const base = root.includes('/') ? root.slice(0, root.lastIndexOf('/') + 1) : '';
-      const manifest = Object.fromEntries([...opfXml.querySelectorAll('manifest item')].map(i => [i.getAttribute('id'), i.getAttribute('href')]));
+      const manifestItems = [...opfXml.querySelectorAll('manifest item')].map(item => ({ id: item.getAttribute('id'), href: item.getAttribute('href') || '', type: item.getAttribute('media-type') || '', properties: item.getAttribute('properties') || '' }));
+      const manifest = Object.fromEntries(manifestItems.map(item => [item.id, item.href]));
+      const coverMeta = [...opfXml.querySelectorAll('metadata meta')].find(meta => (meta.getAttribute('name') || '').toLowerCase() === 'cover');
+      const coverItem = manifestItems.find(item => /(^|\s)cover-image(\s|$)/.test(item.properties)) || manifestItems.find(item => item.id === coverMeta?.getAttribute('content')) || manifestItems.find(item => /cover/i.test(item.id) && item.type.startsWith('image/'));
+      if (coverItem) {
+        const coverHref = decodeURLPath(coverItem.href.replace(/^\.?\//, ''));
+        const coverKey = normalizeZipPath(base + coverHref);
+        const coverUrl = entries.img[coverKey] || entries.img[coverHref] || entries.img[coverItem.href];
+        if (coverUrl) { try { coverData = await resolveCover(coverUrl); } catch (_) {} }
+      }
+      const tocEntries = buildEpubToc(opfXml, manifestItems, base, entries);
+      const tocByFile = new Map();
+      tocEntries.forEach(entry => {
+        if (!tocByFile.has(entry.file)) tocByFile.set(entry.file, []);
+        tocByFile.get(entry.file).push(entry);
+      });
       const ids = [...opfXml.querySelectorAll('spine itemref')].map(i => i.getAttribute('idref'));
       html = ids.map(id => {
-        const href = (manifest[id] || '').replace(/^\.?\//, '');
+        const href = decodeURLPath((manifest[id] || '').replace(/^\.?\//, ''));
+        const docPath = normalizeZipPath(base + href);
         const docBase = normalizeZipPath(base + href.replace(/[^/]+$/, ''));
         const source = entries.text[base + href] || entries.text[href] || '';
         if (!source) return '';
         const doc = new DOMParser().parseFromString(source, 'text/html');
-        return collectBlocks(doc.body || doc, src => resolveEpubImage(src, docBase, entries.img));
+        const docToc = tocByFile.get(docPath) || [];
+        const startAnchors = [];
+        docToc.forEach(entry => {
+          if (!entry.fragment) { startAnchors.push(entry.anchor); return; }
+          const target = doc.getElementById(entry.fragment) || [...doc.querySelectorAll('[name]')].find(el => el.getAttribute('name') === entry.fragment);
+          const block = target?.closest?.('p,h1,h2,h3,h4,h5,h6,blockquote,pre,li') || target?.querySelector?.('p,h1,h2,h3,h4,h5,h6,blockquote,pre,li');
+          if (block) {
+            const previous = block.getAttribute('data-toc-anchor');
+            block.setAttribute('data-toc-anchor', previous ? `${previous}|${entry.anchor}` : entry.anchor);
+          } else {
+            startAnchors.push(entry.anchor);
+          }
+        });
+        return collectBlocks(doc.body || doc, src => resolveEpubImage(src, docBase, entries.img), startAnchors);
       }).join('');
+      if (tocEntries.length) toc = tocEntries.map(({ title, level, anchor }) => ({ title, level, anchor }));
       text = htmlToText(html);
     }
+  }
+  if (html && !toc?.length) {
+    const fallbackToc = buildTocFromHtml(html);
+    if (fallbackToc.toc.length) { html = fallbackToc.html; toc = fallbackToc.toc; }
   }
   if (!text.trim()) text = `Файл «${title}» добавлен.\n\nТекст не удалось извлечь автоматически в этом браузере, но книга сохранена в библиотеке.`;
   const book = { id: `book-${Date.now()}-${Math.random().toString(16).slice(2)}`, title, author, format: extension.toUpperCase(), progress: 0, text: text.trim(), cover: null, updated: Date.now() };
   if (html && htmlToText(html).trim()) book.html = html;
+  if (toc?.length) book.toc = toc;
   if (notes) book.notes = notes;
   if (coverData) book.coverData = coverData;
   return book;
@@ -711,49 +1212,166 @@ function normalizeZipPath(path) {
   path.split('/').forEach(part => { if (!part || part === '.') return; if (part === '..') parts.pop(); else parts.push(part); });
   return parts.join('/');
 }
+function decodeURLPath(path) { try { return decodeURIComponent(path); } catch (_) { return path; } }
 function resolveEpubImage(src, docBase, images) {
   if (!src) return '';
   if (src.startsWith('data:')) return src;
-  const clean = src.split('#')[0].split('?')[0];
+  const clean = decodeURLPath(src.split('#')[0].split('?')[0]);
   const key = normalizeZipPath(docBase.replace(/\/?$/, '/') + clean.replace(/^\.?\//, ''));
   return images[key] || images[clean] || '';
 }
-function fb2BodyToHtml(body, binaries) {
-  const kids = node => [...node.childNodes].map(walk).join('');
+function parseEpubNav(navDoc, navBase) {
+  const navs = [...navDoc.querySelectorAll('nav')];
+  const tocNav = navs.find(nav => {
+    const type = nav.getAttribute('epub:type') || nav.getAttribute('role') || nav.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type') || '';
+    return type.split(/\s+/).includes('toc') || type === 'doc-toc';
+  }) || navs.find(nav => nav.querySelector('a[href]')) || navs[0];
+  const root = tocNav || navDoc.body || navDoc;
+  const out = [];
+  const walk = (ol, level) => {
+    [...ol.children].forEach(li => {
+      if (!li.tagName || li.tagName.toLowerCase() !== 'li') return;
+      const direct = [...li.children].find(child => ['a', 'span'].includes(child.tagName.toLowerCase()));
+      if (direct) {
+        const title = direct.textContent.trim().replace(/\s+/g, ' ');
+        const href = direct.getAttribute('href') || '';
+        if (title && href) out.push({ title, href, level, base: navBase });
+      }
+      const sub = [...li.children].find(child => child.tagName.toLowerCase() === 'ol');
+      if (sub) walk(sub, level + 1);
+    });
+  };
+  const firstList = root.querySelector('ol');
+  if (firstList) walk(firstList, 0);
+  if (!out.length) {
+    root.querySelectorAll('a[href]').forEach(link => {
+      const title = link.textContent.trim().replace(/\s+/g, ' ');
+      if (title) out.push({ title, href: link.getAttribute('href'), level: 0, base: navBase });
+    });
+  }
+  return out;
+}
+function parseEpubNcx(ncxDoc, ncxBase) {
+  const out = [];
+  const points = [...ncxDoc.getElementsByTagName('*')].filter(el => (el.localName || '').toLowerCase() === 'navpoint');
+  points.forEach(point => {
+    const direct = name => [...point.children].find(el => (el.localName || '').toLowerCase() === name);
+    const label = direct('navlabel');
+    const text = label ? [...label.getElementsByTagName('*')].find(el => (el.localName || '').toLowerCase() === 'text') : null;
+    const content = direct('content');
+    const title = text?.textContent.trim().replace(/\s+/g, ' ') || '';
+    const src = content?.getAttribute('src') || '';
+    let level = 0;
+    for (let parent = point.parentNode; parent && parent.nodeType === 1; parent = parent.parentNode) {
+      if ((parent.localName || '').toLowerCase() === 'navpoint') level++;
+    }
+    if (title && src) out.push({ title, href: src, level, base: ncxBase });
+  });
+  return out;
+}
+function buildEpubToc(opfXml, manifestItems, base, entries) {
+  const spine = opfXml.querySelector('spine');
+  const spineToc = spine?.getAttribute('toc') || '';
+  const navItem = manifestItems.find(item => /(^|\s)nav(\s|$)/.test(item.properties));
+  const ncxItem = manifestItems.find(item => item.id === spineToc) || manifestItems.find(item => item.type === 'application/x-dtbncx+xml');
+  let raw = [];
+  if (navItem) {
+    const navHref = decodeURLPath(navItem.href.replace(/^\.?\//, ''));
+    const navPath = normalizeZipPath(base + navHref);
+    const source = entries.text[navPath] || entries.text[base + navItem.href] || '';
+    if (source) {
+      const navDoc = new DOMParser().parseFromString(source, 'text/html');
+      raw = parseEpubNav(navDoc, navPath.slice(0, navPath.lastIndexOf('/') + 1));
+    }
+  }
+  if (!raw.length && ncxItem) {
+    const ncxHref = decodeURLPath(ncxItem.href.replace(/^\.?\//, ''));
+    const ncxPath = normalizeZipPath(base + ncxHref);
+    const source = entries.text[ncxPath] || entries.text[base + ncxItem.href] || '';
+    if (source) {
+      const ncxDoc = new DOMParser().parseFromString(source, 'application/xml');
+      raw = parseEpubNcx(ncxDoc, ncxPath.slice(0, ncxPath.lastIndexOf('/') + 1));
+    }
+  }
+  const toc = [];
+  raw.forEach(item => {
+    const href = decodeURLPath(item.href || '');
+    if (!href || /^[a-z]+:/i.test(href)) return;
+    const [filePart, fragment = ''] = href.split('#');
+    if (!filePart) return;
+    const title = item.title.trim();
+    if (!title) return;
+    const file = normalizeZipPath(filePart.startsWith('/') ? filePart : item.base + filePart);
+    toc.push({ title, level: Math.max(0, Number(item.level) || 0), anchor: `toc-${toc.length}`, file, fragment: decodeURLPath(fragment) });
+  });
+  return toc;
+}
+function fb2BodyToHtml(body, binaries, toc = null) {
+  const localTag = node => (node.tagName || '').toLowerCase().replace(/^.*:/, '');
+  const titleText = node => [...node.childNodes].filter(child => child.nodeType === 1 && localTag(child) === 'p').map(child => child.textContent.trim()).filter(Boolean).join(' ') || node.textContent.trim();
+  const marker = anchor => `<span class="toc-marker" data-toc="${anchor}"></span>`;
+  const addEntry = (title, level) => {
+    if (!toc || !title) return '';
+    const anchor = `toc-${toc.length}`;
+    toc.push({ title, anchor, level });
+    return marker(anchor);
+  };
+  const kids = (node, level) => [...node.childNodes].map(child => walk(child, level)).join('');
   const imgFor = node => {
     const href = node.getAttribute('xlink:href') || node.getAttribute('l:href') || node.getAttribute('href') || '';
     const bin = binaries[href.replace(/^#/, '')];
     return bin ? `<img src="data:${bin.type};base64,${bin.data}" alt="">` : '';
   };
-  function walk(node) {
+  function walk(node, level = 0) {
     if (node.nodeType === 3) return escapeHTML(node.textContent);
     if (node.nodeType !== 1) return '';
-    const tag = (node.tagName || '').toLowerCase().replace(/^.*:/, '');
-    if (tag === 'p' || tag === 'subtitle' || tag === 'text-author') return `<p>${kids(node)}</p>`;
-    if (tag === 'title') { const t = node.textContent.trim(); return t ? `<h3>${escapeHTML(t)}</h3>` : ''; }
-    if (tag === 'emphasis') return `<em>${kids(node)}</em>`;
-    if (tag === 'strong') return `<strong>${kids(node)}</strong>`;
-    if (tag === 'strikethrough') return `<s>${kids(node)}</s>`;
-    if (tag === 'sub') return `<sub>${kids(node)}</sub>`;
-    if (tag === 'sup') return `<sup>${kids(node)}</sup>`;
-    if (tag === 'v') return `${kids(node)}<br>`;
+    const tag = localTag(node);
+    if (tag === 'section') {
+      const titleNode = [...node.childNodes].find(child => child.nodeType === 1 && localTag(child) === 'title');
+      const prefix = titleNode ? addEntry(titleText(titleNode), level) : '';
+      return prefix + kids(node, level + 1);
+    }
+    if (tag === 'p' || tag === 'subtitle' || tag === 'text-author') return `<p>${kids(node, level)}</p>`;
+    if (tag === 'title') { const t = titleText(node); return t ? `<h3>${escapeHTML(t)}</h3>` : ''; }
+    if (tag === 'emphasis') return `<em>${kids(node, level)}</em>`;
+    if (tag === 'strong') return `<strong>${kids(node, level)}</strong>`;
+    if (tag === 'strikethrough') return `<s>${kids(node, level)}</s>`;
+    if (tag === 'sub') return `<sub>${kids(node, level)}</sub>`;
+    if (tag === 'sup') return `<sup>${kids(node, level)}</sup>`;
+    if (tag === 'v') return `${kids(node, level)}<br>`;
     if (tag === 'empty-line') return '<p><br></p>';
     if (tag === 'image') return imgFor(node);
     if (tag === 'a') {
       const href = node.getAttribute('xlink:href') || node.getAttribute('l:href') || node.getAttribute('href') || '';
-      if (href.startsWith('#')) return `<button type="button" class="note-link" data-note="${escapeHTML(href.slice(1))}">${kids(node)}</button>`;
-      return kids(node);
+      if (href.startsWith('#')) return `<button type="button" class="note-link" data-note="${escapeHTML(href.slice(1))}">${kids(node, level)}</button>`;
+      return kids(node, level);
     }
-    return kids(node);
+    return kids(node, level);
   }
-  return [...body.childNodes].map(node => {
+  const topTitle = [...body.childNodes].find(child => child.nodeType === 1 && localTag(child) === 'title');
+  const prefix = topTitle ? addEntry(titleText(topTitle), 0) : '';
+  return prefix + [...body.childNodes].map(node => {
     if (node.nodeType === 3) return node.textContent.trim() ? `<p>${escapeHTML(node.textContent)}</p>` : '';
-    return walk(node);
+    return walk(node, topTitle ? 1 : 0);
   }).join('');
 }
-function collectBlocks(root, resolveImg) {
+function collectBlocks(root, resolveImg, startAnchors = []) {
   const doc = document.implementation.createHTMLDocument('');
   const blocks = [];
+  const usedAnchors = new Set();
+  const addMarker = anchor => {
+    if (!anchor || usedAnchors.has(anchor)) return;
+    usedAnchors.add(anchor);
+    const marker = doc.createElement('span');
+    marker.className = 'toc-marker';
+    marker.setAttribute('data-toc', anchor);
+    blocks.push(marker);
+  };
+  const markerAttr = node => {
+    const attr = node.getAttribute && node.getAttribute('data-toc-anchor');
+    if (attr) attr.split('|').forEach(addMarker);
+  };
+  startAnchors.forEach(addMarker);
   const inlineNode = node => {
     if (node.nodeType === 3) return node.textContent ? doc.createTextNode(node.textContent) : null;
     if (node.nodeType !== 1) return null;
@@ -786,12 +1404,14 @@ function collectBlocks(root, resolveImg) {
     const tag = node.tagName.toLowerCase();
     if (['script', 'style', 'link', 'meta', 'head', 'title'].includes(tag)) return;
     if (['p', 'h1', 'h2', 'h3', 'h4', 'blockquote', 'pre'].includes(tag)) {
+      markerAttr(node);
       const el = doc.createElement(tag); appendInline(node, el);
       if (el.textContent.trim() || el.querySelector('img')) blocks.push(el);
       return;
     }
-    if (tag === 'hr') { blocks.push(doc.createElement('hr')); return; }
+    if (tag === 'hr') { markerAttr(node); blocks.push(doc.createElement('hr')); return; }
     if (tag === 'ul' || tag === 'ol') {
+      if (node.querySelectorAll) node.querySelectorAll('[data-toc-anchor]').forEach(markerAttr);
       const list = doc.createElement(tag);
       node.childNodes.forEach(child => {
         if (child.nodeType === 3) { pushText(child.textContent); return; }
@@ -801,8 +1421,9 @@ function collectBlocks(root, resolveImg) {
       if (list.children.length) blocks.push(list);
       return;
     }
-    if (tag === 'li') { const p = doc.createElement('p'); appendInline(node, p); if (p.textContent.trim() || p.querySelector('img')) blocks.push(p); return; }
+    if (tag === 'li') { markerAttr(node); const p = doc.createElement('p'); appendInline(node, p); if (p.textContent.trim() || p.querySelector('img')) blocks.push(p); return; }
     if (tag === 'img') {
+      markerAttr(node);
       const built = inlineNode(node);
       if (built) { const wrap = doc.createElement('p'); wrap.appendChild(built); blocks.push(wrap); }
       return;
@@ -813,11 +1434,31 @@ function collectBlocks(root, resolveImg) {
   const wrap = doc.createElement('div'); blocks.forEach(item => wrap.appendChild(item));
   return wrap.innerHTML;
 }
+function buildTocFromHtml(html) {
+  if (!html) return { html, toc: [] };
+  const holder = document.createElement('div');
+  holder.innerHTML = html;
+  const toc = [];
+  holder.querySelectorAll('h1,h2,h3,h4').forEach(heading => {
+    const title = heading.textContent.trim().replace(/\s+/g, ' ');
+    if (!title) return;
+    const anchor = `toc-h${toc.length}`;
+    toc.push({ title, level: Math.max(0, Number(heading.tagName[1]) - 1), anchor });
+    const marker = document.createElement('span');
+    marker.className = 'toc-marker';
+    marker.setAttribute('data-toc', anchor);
+    let target = heading;
+    while (target.parentNode && target.parentNode !== holder) target = target.parentNode;
+    target.parentNode.insertBefore(marker, target);
+  });
+  return { html: holder.innerHTML, toc };
+}
 function docxToHtml(docXml, relsXml, images) {
   const doc = document.implementation.createHTMLDocument('');
   const rels = {};
   [...relsXml.getElementsByTagName('Relationship')].forEach(rel => { rels[rel.getAttribute('Id')] = rel.getAttribute('Target'); });
   const blocks = [];
+  const toc = [];
   const imgSrc = embedId => {
     const target = rels[embedId];
     if (!target) return '';
@@ -860,11 +1501,20 @@ function docxToHtml(docXml, relsXml, images) {
       return;
     }
     closeList();
-    const tag = styleName.startsWith('heading1') ? 'h3' : styleName.startsWith('heading') ? 'h4' : 'p';
+    const isHeading = styleName.startsWith('heading');
+    const tag = styleName.startsWith('heading1') ? 'h3' : isHeading ? 'h4' : 'p';
+    if (isHeading) {
+      const title = htmlToText(inner).trim().replace(/\s+/g, ' ');
+      if (title) {
+        const anchor = `toc-${toc.length}`;
+        toc.push({ title, level: styleName.startsWith('heading1') ? 0 : 1, anchor });
+        blocks.push(`<span class="toc-marker" data-toc="${anchor}"></span>`);
+      }
+    }
     blocks.push(`<${tag}>${inner}</${tag}>`);
   });
   closeList();
-  return blocks.join('');
+  return { html: blocks.join(''), toc };
 }
 function bytesToBase64(bytes) {
   let out = ''; const CHUNK = 0x8000;
@@ -873,19 +1523,39 @@ function bytesToBase64(bytes) {
 }
 function mimeForImage(name) {
   const ext = name.split('.').pop().toLowerCase();
-  return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' }[ext] || '';
+  return { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml', bmp: 'image/bmp' }[ext] || '';
 }
 async function unzip(file) {
   const buffer = await file.arrayBuffer(), view = new DataView(buffer), bytes = new Uint8Array(buffer), decoder = new TextDecoder();
   let eocd = -1; for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 66000); i--) if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   if (eocd < 0) throw new Error('Не удалось прочитать архив книги'); const count = view.getUint16(eocd + 10, true), centralOffset = view.getUint32(eocd + 16, true); let pos = centralOffset; const text = {}, img = {};
-  for (let i = 0; i < count; i++) { if (view.getUint32(pos, true) !== 0x02014b50) break; const method = view.getUint16(pos + 10, true), compressed = view.getUint32(pos + 20, true), nameLen = view.getUint16(pos + 28, true), extraLen = view.getUint16(pos + 30, true), commentLen = view.getUint16(pos + 32, true), localOffset = view.getUint32(pos + 42, true); const name = decoder.decode(bytes.slice(pos + 46, pos + 46 + nameLen)); pos += 46 + nameLen + extraLen + commentLen; if (name.endsWith('/')) continue; const lp = localOffset + 30, localNameLen = view.getUint16(localOffset + 26, true), localExtraLen = view.getUint16(localOffset + 28, true), data = bytes.slice(lp + localNameLen + localExtraLen, lp + localNameLen + localExtraLen + compressed); let raw = data; if (method === 8) raw = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer()); const mime = mimeForImage(name); if (mime) img[name] = `data:${mime};base64,${bytesToBase64(raw)}`; else if (!/\.(otf|ttf|woff2?|eot)$/i.test(name)) text[name] = decoder.decode(raw); }
+  for (let i = 0; i < count; i++) { if (view.getUint32(pos, true) !== 0x02014b50) break; const method = view.getUint16(pos + 10, true), compressed = view.getUint32(pos + 20, true), nameLen = view.getUint16(pos + 28, true), extraLen = view.getUint16(pos + 30, true), commentLen = view.getUint16(pos + 32, true), localOffset = view.getUint32(pos + 42, true); const name = decoder.decode(bytes.slice(pos + 46, pos + 46 + nameLen)); pos += 46 + nameLen + extraLen + commentLen; if (name.endsWith('/')) continue; const lp = localOffset + 30, localNameLen = view.getUint16(localOffset + 26, true), localExtraLen = view.getUint16(localOffset + 28, true), data = bytes.slice(lp + localNameLen + localExtraLen, lp + localNameLen + localExtraLen + compressed); let raw = data; if (method === 8) raw = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer()); const mime = mimeForImage(name); if (mime) img[name] = `data:${mime};base64,${bytesToBase64(raw)}`; else if (!/\.(otf|ttf|woff2?|eot)$/i.test(name)) text[name] = decodeBytesSmart(raw); }
   return { text, img };
 }
 
-window.addEventListener('popstate', () => { if (settingsOpen) { settingsOpen = false; render(); } else if (view === 'reader') { openLibrary(); } else if (state.lastReaderId && state.books.some(book => book.id === state.lastReaderId)) { openReader(state.lastReaderId); } });
-window.addEventListener('resize', () => { if (view === 'reader') { paginationCache = null; render(); } });
-window.addEventListener('pagehide', () => { try { saveState(); } catch (_) {} });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { try { saveState(); } catch (_) {} } });
+let nativeBackBound = false;
+let nativeBackAttempts = 0;
+function setupNativeBack() {
+  if (nativeBackBound) return;
+  const nativeApp = window.Capacitor?.Plugins?.App;
+  if (!nativeApp || typeof nativeApp.addListener !== 'function') {
+    if (nativeBackAttempts++ < 20) setTimeout(setupNativeBack, 250);
+    return;
+  }
+  nativeBackBound = true;
+  nativeApp.addListener('backButton', () => { navigateBack(); });
+}
+window.addEventListener('popstate', event => {
+  if (document.querySelector('.toc-popup')) { closeToc(); return; }
+  if (settingsOpen) { settingsOpen = false; flushPendingSettingsApply(); render(); return; }
+  if (view === 'reader') return;
+  const id = event.state?.id || state.lastReaderId;
+  if (id && state.books.some(book => book.id === id)) openReader(id, { push: false });
+});
+window.addEventListener('resize', () => { if (view === 'reader') { paginationCaches.clear(); positionedId = null; render(); } });
+window.addEventListener('pagehide', () => { try { saveState(activeBook()); } catch (_) {} });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { try { saveState(activeBook()); } catch (_) {} } });
+document.addEventListener('error', event => { const target = event.target; if (target instanceof HTMLImageElement && target.closest('.cover')) target.remove(); }, true);
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
-render();
+setupNativeBack();
+init();
